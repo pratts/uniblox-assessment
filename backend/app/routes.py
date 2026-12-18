@@ -4,7 +4,7 @@ from functools import wraps
 
 from flask import Blueprint, current_app, jsonify
 
-from . import auth, carts, catalog, checkout, coupons, orders
+from . import auth, carts, catalog, checkout, coupons, orders, reports
 from .db import transaction
 from .validation import integer, json_body, optional_string, query_int
 
@@ -103,3 +103,19 @@ def generate_coupon(conn):
     config = current_app.config["STORE"]
     coupon, created = coupons.generate(conn, config.coupon_every_n_orders, config.coupon_percent)
     return jsonify(coupon), 201 if created else 200
+
+
+@admin.get("/orders")
+@in_transaction(snapshot=True)
+def list_orders(conn):
+    """Admin: every order, oldest first, with paging."""
+    limit = query_int("limit", default=100, minimum=1, maximum=500)
+    offset = query_int("offset", default=0, minimum=0, maximum=10**9)
+    return jsonify(orders.list_all(conn, limit, offset))
+
+
+@admin.get("/report")
+@in_transaction(snapshot=True)
+def report(conn):
+    """Admin: totals, sales, inventory and coupon status from one snapshot."""
+    return jsonify(reports.summary(conn))
