@@ -4,7 +4,7 @@ from functools import wraps
 
 from flask import Blueprint, current_app, jsonify
 
-from . import auth, catalog
+from . import auth, carts, catalog
 from .db import transaction
 from .validation import integer, json_body, optional_string, query_int
 
@@ -40,3 +40,32 @@ def in_transaction(*, as_user=False, snapshot=False):
 def list_products(conn):
     """All products."""
     return jsonify(products=catalog.list_products(conn))
+
+
+@api.post("/carts")
+@in_transaction(as_user=True)
+def create_cart(conn, user_id):
+    """Open a cart for the caller."""
+    return jsonify(carts.create(conn, user_id)), 201
+
+
+@api.get("/carts/<uuid:cart_id>")
+@in_transaction(as_user=True, snapshot=True)
+def get_cart(conn, user_id, cart_id):
+    """The caller's cart."""
+    return jsonify(carts.view(conn, user_id, cart_id))
+
+
+@api.put("/carts/<uuid:cart_id>/items/<int:product_id>")
+@in_transaction(as_user=True)
+def set_cart_item(conn, user_id, cart_id, product_id):
+    """Set a product's quantity in the caller's cart."""
+    quantity = integer(json_body(required=["quantity"]), "quantity", minimum=1)
+    return jsonify(carts.set_item(conn, user_id, cart_id, product_id, quantity))
+
+
+@api.delete("/carts/<uuid:cart_id>/items/<int:product_id>")
+@in_transaction(as_user=True)
+def remove_cart_item(conn, user_id, cart_id, product_id):
+    """Remove a product from the caller's cart."""
+    return jsonify(carts.remove_item(conn, user_id, cart_id, product_id))
