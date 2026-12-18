@@ -4,7 +4,7 @@ from functools import wraps
 
 from flask import Blueprint, current_app, jsonify
 
-from . import auth, carts, catalog, coupons
+from . import auth, carts, catalog, checkout, coupons, orders
 from .db import transaction
 from .validation import integer, json_body, optional_string, query_int
 
@@ -76,3 +76,21 @@ def set_cart_item(conn, user_id, cart_id, product_id):
 def remove_cart_item(conn, user_id, cart_id, product_id):
     """Remove a product from the caller's cart."""
     return jsonify(carts.remove_item(conn, user_id, cart_id, product_id))
+
+
+@api.post("/carts/<uuid:cart_id>/checkout")
+@in_transaction(as_user=True)
+def checkout_cart(conn, user_id, cart_id):
+    """Turn the cart into an order; a repeat of the same request returns the same order."""
+    body = json_body(required=["expected_subtotal_cents"], optional=["coupon_code"])
+    expected = integer(body, "expected_subtotal_cents", minimum=0)
+    code = optional_string(body, "coupon_code")
+    order, created = checkout.checkout(conn, user_id, cart_id, expected, code)
+    return jsonify(order), 201 if created else 200
+
+
+@api.get("/orders/<uuid:order_id>")
+@in_transaction(as_user=True, snapshot=True)
+def get_order(conn, user_id, order_id):
+    """One of the caller's own orders."""
+    return jsonify(orders.get_owned(conn, user_id, order_id))
