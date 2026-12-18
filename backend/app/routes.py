@@ -4,7 +4,7 @@ from functools import wraps
 
 from flask import Blueprint, current_app, jsonify
 
-from . import auth, carts, catalog
+from . import auth, carts, catalog, coupons
 from .db import transaction
 from .validation import integer, json_body, optional_string, query_int
 
@@ -40,6 +40,13 @@ def in_transaction(*, as_user=False, snapshot=False):
 def list_products(conn):
     """All products."""
     return jsonify(products=catalog.list_products(conn))
+
+
+@api.get("/coupons")
+@in_transaction(snapshot=True)
+def list_my_coupons(conn):
+    """Coupons that nobody has used yet."""
+    return jsonify(coupons=coupons.list_available(conn))
 
 
 @api.post("/carts")
