@@ -2,6 +2,7 @@ import atexit
 
 from flask import Flask
 
+from .cli import register_commands
 from .config import Config
 from .db import create_pool
 from .errors import register_error_handlers
@@ -22,4 +23,5 @@ def create_app(config=None):
     app.register_blueprint(api)
     app.register_blueprint(admin)
     register_error_handlers(app)
+    register_commands(app, pool, config)
     return app
