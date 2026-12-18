@@ -94,3 +94,12 @@ def checkout_cart(conn, user_id, cart_id):
 def get_order(conn, user_id, order_id):
     """One of the caller's own orders."""
     return jsonify(orders.get_owned(conn, user_id, order_id))
+
+
+@admin.post("/coupons")
+@in_transaction()
+def generate_coupon(conn):
+    """Admin: issue the coupon for the next milestone, or return the existing one."""
+    config = current_app.config["STORE"]
+    coupon, created = coupons.generate(conn, config.coupon_every_n_orders, config.coupon_percent)
+    return jsonify(coupon), 201 if created else 200
