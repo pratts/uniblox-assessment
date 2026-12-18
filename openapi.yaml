@@ -1,0 +1,659 @@
+openapi: 3.1.0
+info:
+  title: Checkout and Rewards API
+  version: 1.0.0
+  description: |
+    Carts, checkout, orders and milestone coupons for a small store.
+
+    **Authentication** (when the server runs with `AUTH_ENABLED=true`). Every operation needs
+    `Authorization: Bearer <JWT>`. The token is HS256 and must carry `sub` (the user id, as a
+    string), `role` (`customer` or `admin`) and `exp`. The caller is the token's user: no request
+    carries a user id. Operations under `/admin` also require `role: admin`. Customers can reach
+    only their own carts and orders; anyone else's are reported as 404.
+
+    **Authentication off** (`AUTH_ENABLED=false`, the default). No token is needed or checked.
+    The caller is an administrator acting as the user in the optional `X-User-Id` header
+    (default 1), so carts and orders still belong to that user. That is why `security` lists
+    the token as optional, and why the 401 and 403 responses below apply only when authentication
+    is on.
+
+    **Money** is always an integer number of cents.
+
+    **Retries.** Checkout is idempotent per cart: repeating the same request returns the original
+    order with 200. Setting a cart item's quantity is idempotent. On a timeout or a 5xx, resend
+    the identical request.
+
+    **Errors** share one envelope (`ErrorResponse`). Branch on `error.code`.
+
+    Unexpected failures return 500 `internal_error`, and an exhausted database pool, or a lock wait or statement that exceeds its limit, returns 503
+    `service_busy` (nothing was changed, so retry); both use the same envelope and are not repeated on each operation.
+servers:
+  - url: http://127.0.0.1:8000/api/v1
+    description: Local development
+# An empty requirement ({}) makes the token optional: it is needed only when the server runs
+# with AUTH_ENABLED=true.
+security:
+  - {}
+  - bearerAuth: []
+tags:
+  - name: Catalog
+  - name: Carts
+  - name: Checkout
+  - name: Coupons
+  - name: Admin
+    description: Requires the `admin` role.
+
+paths:
+  /products:
+    get:
+      tags: [Catalog]
+      operationId: listProducts
+      summary: List products with current price and stock
+      responses:
+        "200":
+          description: All products.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [products]
+                properties:
+                  products:
+                    type: array
+                    items: {$ref: "#/components/schemas/Product"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /coupons:
+    get:
+      tags: [Coupons]
+      operationId: listMyCoupons
+      summary: List the caller's unused coupons
+      description: |
+        Every coupon that has not been used, whoever it is for. Listing does not reserve a
+        coupon: checkout verifies the one chosen.
+      responses:
+        "200":
+          description: Unused coupons, largest discount first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [coupons]
+                properties:
+                  coupons:
+                    type: array
+                    items: {$ref: "#/components/schemas/AvailableCoupon"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /carts:
+    post:
+      tags: [Carts]
+      operationId: createCart
+      summary: Create an empty cart for the caller
+      responses:
+        "201":
+          description: The new cart.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Cart"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: The token's user no longer exists (`user_not_found`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+
+  /carts/{cart_id}:
+    parameters:
+      - {$ref: "#/components/parameters/CartId"}
+    get:
+      tags: [Carts]
+      operationId: getCart
+      summary: View a cart with current prices and totals
+      description: |
+        Prices are the current product prices. Each line reports the stock available and whether
+        it covers the quantity. For a checked-out cart, use `order_id` to see what was charged.
+      responses:
+        "200":
+          description: The cart.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Cart"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/CartNotFound"}
+
+  /carts/{cart_id}/items/{product_id}:
+    parameters:
+      - {$ref: "#/components/parameters/CartId"}
+      - {$ref: "#/components/parameters/ProductId"}
+    put:
+      tags: [Carts]
+      operationId: setCartItem
+      summary: Add a product or change its quantity
+      description: |
+        Sets the quantity rather than adding to it, so repeating the request is harmless. The
+        quantity may not exceed the stock available now; stock is not reserved.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [quantity]
+              properties:
+                quantity:
+                  type: integer
+                  minimum: 1
+                  examples: [2]
+      responses:
+        "200":
+          description: The updated cart.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Cart"}
+        "400": {$ref: "#/components/responses/ValidationError"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: The cart or the product does not exist (`cart_not_found`, `product_not_found`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "409":
+          description: Not enough stock, or the cart was already checked out.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+              examples:
+                insufficient_stock:
+                  value:
+                    error:
+                      code: insufficient_stock
+                      message: Not enough inventory.
+                      details:
+                        items: [{product_id: 5, requested: 4, available: 3}]
+                cart_checked_out:
+                  value:
+                    error:
+                      code: cart_checked_out
+                      message: A checked-out cart cannot be changed.
+                      details: {}
+    delete:
+      tags: [Carts]
+      operationId: removeCartItem
+      summary: Remove a product from the cart
+      description: Succeeds, and changes nothing, if the product is not in the cart.
+      responses:
+        "200":
+          description: The updated cart.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Cart"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/CartNotFound"}
+        "409":
+          description: The cart was already checked out (`cart_checked_out`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+
+  /carts/{cart_id}/checkout:
+    parameters:
+      - {$ref: "#/components/parameters/CartId"}
+    post:
+      tags: [Checkout]
+      operationId: checkoutCart
+      summary: Turn a cart into an order
+      description: |
+        Runs as one transaction: a failed checkout takes no stock, leaves any coupon available and
+        leaves the cart open. Placing orders never creates coupons; only an administrator does.
+
+        **Idempotency.** Once a cart is checked out, the same request (same
+        `expected_subtotal_cents` and `coupon_code`) returns the original order with 200. A
+        different request gets 409 `cart_already_checked_out` with the order id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_subtotal_cents]
+              properties:
+                expected_subtotal_cents:
+                  type: integer
+                  minimum: 0
+                  description: The `subtotal_cents` the customer saw, before any discount.
+                  examples: [4998]
+                coupon_code:
+                  type: [string, "null"]
+                  minLength: 1
+                  description: Case-insensitive.
+                  examples: [SAVE-9F2C1A7B3D]
+      responses:
+        "201":
+          description: The order was created.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "200":
+          description: Replay of an earlier identical checkout; the original order.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "400": {$ref: "#/components/responses/ValidationError"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/CartNotFound"}
+        "409":
+          description: The request conflicts with the current state. Nothing was changed.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+              examples:
+                cart_empty:
+                  value:
+                    error: {code: cart_empty, message: Cannot check out an empty cart., details: {}}
+                insufficient_stock:
+                  value:
+                    error:
+                      code: insufficient_stock
+                      message: Not enough inventory.
+                      details:
+                        items: [{product_id: 5, requested: 3, available: 1}]
+                price_changed:
+                  value:
+                    error:
+                      code: price_changed
+                      message: The cart total differs from what you confirmed.
+                      details: {expected_subtotal_cents: 4998, current_subtotal_cents: 6000}
+                coupon_already_redeemed:
+                  value:
+                    error:
+                      code: coupon_already_redeemed
+                      message: Coupon has already been used.
+                      details: {}
+                cart_already_checked_out:
+                  value:
+                    error:
+                      code: cart_already_checked_out
+                      message: Cart was checked out with different parameters.
+                      details: {order_id: 7b0f2a9e-3f0e-4a69-8f55-0a6d5e1c2b11}
+        "422":
+          description: The coupon code does not exist (`coupon_invalid`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+
+  /orders/{order_id}:
+    parameters:
+      - name: order_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      tags: [Checkout]
+      operationId: getOrder
+      summary: Read one of the caller's orders
+      description: |
+        The order keeps the names, prices, coupon and totals as they were at purchase, whatever
+        later happens to the products.
+      responses:
+        "200":
+          description: The order.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: No such order, or it belongs to another user (`order_not_found`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+
+  /admin/coupons:
+    post:
+      tags: [Admin]
+      operationId: generateCoupon
+      summary: Generate the coupon for the oldest unrewarded milestone
+      description: |
+        A coupon is generated only when a milestone (every *n*th placed order) has been reached
+        and has no coupon yet. If every reached milestone already has its coupon, nothing new is
+        made and the most recent one is returned with a message, so repeating the request is
+        safe. If several milestones are unrewarded, each call generates the next one. The
+        coupon is usable once, by anyone.
+      responses:
+        "201":
+          description: A new coupon was generated.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/GeneratedCoupon"}
+        "200":
+          description: A coupon already existed for the latest reached milestone; it is returned.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/GeneratedCoupon"}
+              examples:
+                already_generated:
+                  value:
+                    code: SAVE-9F2C1A7B3D
+                    percent: 10
+                    milestone: 5
+                    message: A coupon was already generated for milestone 5.
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: No order milestone has been reached yet (`no_eligible_milestone`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+              examples:
+                no_eligible_milestone:
+                  value:
+                    error:
+                      code: no_eligible_milestone
+                      message: No order milestone has been reached.
+                      details: {orders_placed: 4, next_milestone: 5}
+
+  /admin/orders:
+    get:
+      tags: [Admin]
+      operationId: listOrders
+      summary: List every order, for reconciling the report
+      description: |
+        All placed orders, oldest first, each with its lines. Their totals add up to the figures
+        in `/admin/report`. Page through with `limit` and `offset` until `offset` reaches `total`.
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 100}
+        - name: offset
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+      responses:
+        "200":
+          description: One page of orders.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OrderList"}
+        "400": {$ref: "#/components/responses/ValidationError"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+
+  /admin/report:
+    get:
+      tags: [Admin]
+      operationId: getReport
+      summary: Sales, coupon and inventory summary
+      description: |
+        Read-only. Every figure comes from one database snapshot, derived from orders and coupons,
+        so the totals always reconcile.
+      responses:
+        "200":
+          description: The summary.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Report"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: HS256 JWT with claims `sub`, `role` (`customer` or `admin`) and `exp`.
+
+  parameters:
+    CartId:
+      name: cart_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    ProductId:
+      name: product_id
+      in: path
+      required: true
+      schema: {type: integer, format: int64, minimum: 1}
+
+  responses:
+    Unauthorized:
+      description: The token is missing, malformed, wrongly signed, expired or lacks a claim.
+      headers:
+        WWW-Authenticate:
+          schema: {type: string, const: Bearer}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          examples:
+            unauthorized:
+              value:
+                error: {code: unauthorized, message: A bearer token is required., details: {}}
+    Forbidden:
+      description: The token is valid but does not carry the `admin` role.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          examples:
+            forbidden:
+              value:
+                error: {code: forbidden, message: The admin role is required., details: {}}
+    ValidationError:
+      description: The body is not an object, has missing or unknown fields, or a bad value.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          examples:
+            validation_error:
+              value:
+                error:
+                  code: validation_error
+                  message: Missing or unknown fields.
+                  details: {missing: [quantity], unknown: []}
+    CartNotFound:
+      description: No such cart, or it belongs to another user (`cart_not_found`).
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+
+  schemas:
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, details]
+          properties:
+            code:
+              type: string
+              description: Stable and machine-readable.
+              enum:
+                - validation_error
+                - unauthorized
+                - forbidden
+                - user_not_found
+                - product_not_found
+                - cart_not_found
+                - order_not_found
+                - not_found
+                - method_not_allowed
+                - request_entity_too_large
+                - insufficient_stock
+                - cart_checked_out
+                - cart_empty
+                - price_changed
+                - coupon_already_redeemed
+                - cart_already_checked_out
+                - no_eligible_milestone
+                - coupon_invalid
+                - internal_error
+                - service_busy
+            message:
+              type: string
+              description: For people, not for programs.
+            details:
+              type: object
+              description: Structured context that depends on `code`.
+              additionalProperties: true
+
+    Product:
+      type: object
+      additionalProperties: false
+      required: [product_id, name, unit_price_cents, available_quantity]
+      properties:
+        product_id: {type: integer, format: int64}
+        name: {type: string}
+        unit_price_cents: {type: integer, minimum: 0}
+        available_quantity: {type: integer, minimum: 0}
+
+    CartItem:
+      type: object
+      additionalProperties: false
+      required: [product_id, name, unit_price_cents, quantity, line_total_cents,
+                 available_quantity, sufficient_stock]
+      properties:
+        product_id: {type: integer, format: int64}
+        name: {type: string}
+        unit_price_cents: {type: integer, minimum: 0, description: Current price.}
+        quantity: {type: integer, minimum: 1}
+        line_total_cents: {type: integer, minimum: 0}
+        available_quantity: {type: integer, minimum: 0, description: Stock right now.}
+        sufficient_stock: {type: boolean}
+
+    Cart:
+      type: object
+      additionalProperties: false
+      required: [id, user_id, status, items, subtotal_cents, order_id]
+      properties:
+        id: {type: string, format: uuid}
+        user_id: {type: integer, format: int64}
+        status: {type: string, enum: [open, checked_out]}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/CartItem"}
+        subtotal_cents:
+          type: integer
+          minimum: 0
+          description: Sum of the lines at current prices. Send this as `expected_subtotal_cents`.
+        order_id:
+          type: [string, "null"]
+          format: uuid
+          description: Set once the cart has been checked out.
+
+    OrderItem:
+      type: object
+      additionalProperties: false
+      required: [product_id, name, unit_price_cents, quantity, line_total_cents]
+      properties:
+        product_id: {type: integer, format: int64}
+        name: {type: string, description: The name at purchase time.}
+        unit_price_cents: {type: integer, minimum: 0, description: The price at purchase time.}
+        quantity: {type: integer, minimum: 1}
+        line_total_cents: {type: integer, minimum: 0}
+
+    Order:
+      type: object
+      additionalProperties: false
+      required: [id, cart_id, user_id, created_at, coupon_code, coupon_percent, subtotal_cents,
+                 discount_cents, total_cents, items]
+      properties:
+        id: {type: string, format: uuid}
+        cart_id: {type: string, format: uuid}
+        user_id: {type: integer, format: int64}
+        created_at: {type: string, format: date-time}
+        coupon_code: {type: [string, "null"], description: The coupon used, if any.}
+        coupon_percent: {type: [integer, "null"]}
+        subtotal_cents: {type: integer, minimum: 0, description: Before the discount.}
+        discount_cents:
+          type: integer
+          minimum: 0
+          description: "`(subtotal_cents * percent + 50) // 100`, rounded half up, once per order."
+        total_cents: {type: integer, minimum: 0, description: subtotal_cents - discount_cents}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/OrderItem"}
+
+    AvailableCoupon:
+      type: object
+      additionalProperties: false
+      required: [code, percent]
+      properties:
+        code: {type: string}
+        percent: {type: integer, minimum: 1, maximum: 100}
+
+    OrderList:
+      type: object
+      additionalProperties: false
+      required: [orders, total, limit, offset]
+      properties:
+        orders:
+          type: array
+          items: {$ref: "#/components/schemas/Order"}
+        total: {type: integer, minimum: 0, description: All orders, not just this page.}
+        limit: {type: integer}
+        offset: {type: integer}
+
+    GeneratedCoupon:
+      type: object
+      additionalProperties: false
+      required: [code, percent, milestone, message]
+      properties:
+        code: {type: string}
+        percent: {type: integer, minimum: 1, maximum: 100}
+        milestone: {type: integer, minimum: 1, description: The order count that earned it.}
+        message: {type: string}
+
+    Report:
+      type: object
+      additionalProperties: false
+      required: [total_orders, gross_revenue_cents, total_discount_cents, net_revenue_cents,
+                 purchased_by_product, inventory, coupons]
+      properties:
+        total_orders: {type: integer, minimum: 0}
+        gross_revenue_cents: {type: integer, minimum: 0, description: Before discounts.}
+        total_discount_cents: {type: integer, minimum: 0}
+        net_revenue_cents: {type: integer, minimum: 0, description: Gross minus discounts.}
+        purchased_by_product:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [product_id, name, quantity]
+            properties:
+              product_id: {type: integer, format: int64}
+              name: {type: string}
+              quantity: {type: integer, minimum: 1}
+        inventory:
+          type: array
+          items: {$ref: "#/components/schemas/Product"}
+        coupons:
+          type: object
+          additionalProperties: false
+          required: [generated, available, redeemed, items]
+          properties:
+            generated: {type: integer, minimum: 0, description: Coupons an administrator generated.}
+            available: {type: integer, minimum: 0}
+            redeemed: {type: integer, minimum: 0}
+            items:
+              type: array
+              items: {$ref: "#/components/schemas/ReportCoupon"}
+
+    ReportCoupon:
+      type: object
+      additionalProperties: false
+      required: [code, percent, milestone, redeemed_order_id, redeemed_user_id,
+                 redeemed_user_name]
+      properties:
+        code: {type: string}
+        percent: {type: integer, minimum: 1, maximum: 100}
+        milestone:
+          type: [integer, "null"]
+          description: The order count that earned it.
+        redeemed_order_id: {type: [string, "null"], format: uuid}
+        redeemed_user_id: {type: [integer, "null"], format: int64}
+        redeemed_user_name: {type: [string, "null"]}
