@@ -294,74 +294,88 @@ the database. Token checks are stateless, so instances only need the same `JWT_S
 
 ## Use of AI
 
-Claude (Claude Code) generated the code, tests and documents from the assignment brief in
-an agent session, and later changes were made the same way. Checks it ran:
+I used Claude (Claude Code) as an agent: it wrote the code, tests and documents, and I planned,
+reviewed, tested and redirected it over a series of sessions. I did not keep transcripts in the
+repo. Below, "I" is me and "the AI" is Claude, so it is clear which corrections came from my
+review and which findings the AI made on its own.
 
-- To check that the tests can fail, it broke each guard in a copy of the code and reran them,
+### Where I corrected, rejected or redirected the AI's output
+
+1. **Coupon semantics: I rejected output the AI had built faithfully.** The AI's first version
+   had only administrator-generated coupons. I then asked for the coupon to be generated
+   during the *n*th checkout and shown to the customer, and then for earned coupons to be
+   private to their owner. The AI implemented both without objecting, but neither matches the
+   brief ("an administrator can request coupon generation"). I asked it to validate the build
+   against the brief, saw the divergence in its report, and decided to go back: coupons are
+   generated only by an administrator, usable by anyone once, and a repeat request returns the
+   existing coupon with a message. All the issuing and ownership code was removed (Decision 8).
+   The AI follows each instruction; weighing it against the brief was my job.
+2. **A suspected leak that was not one.** I saw what looked like Ben viewing Asha's coupon. The
+   AI could not reproduce it, and when I checked the coupon I had seen it was Ben's own. I had
+   been running an older build. Per-user coupons were removed later anyway.
+3. **Authentication: I asked for it, then limited it.** The first version had callers send a
+   `user_id` and left admin endpoints open. I asked for `/api/v1` versioning, JWTs carrying the
+   user and role, admin checks in the API, hardcoded demo tokens in the UI, and one administrator
+   with "access / no access" shown in the UI (Decisions 10, 11). Then I asked for a switch,
+   off by default, or removal if it made the code too complex. After the AI's analysis I chose
+   the switch (Decision 9).
+4. **UI gaps I pointed out.** The admin section was part of the shop page, so I asked for a
+   separate `/admin` URL. The coupon list appeared only when the cart had items, which left no
+   place to see coupons with an empty cart, so it moved to a box that is always visible. I also
+   asked for the user's name in the admin table beside each used coupon.
+5. **Checkout wrote one query per cart line.** I asked for batching, and order lines and stock
+   updates are now one statement each over arrays of values.
+6. **The report could not be reconciled through the API.** Orders were owner-only and no list
+   existed. After checking against the brief I asked for an administrator order list with a test
+   that reconciles it with the report, and for a test of the connection pool's available count.
+7. **Seeded promotions.** The AI had seeded two promotional coupons, which made the report's
+   `generated` figure disagree with the order count. I asked for them to be removed, so every
+   coupon now comes from a milestone. Its tests had relied on them, so the test fixture adds two
+   coupons and a test asserts that the shipped seed has none.
+8. **The brief itself.** The AI had not committed the assignment text. I asked for it.
+9. **Choosing and limiting.** I asked the AI to review its own code and report fixes by
+   severity. I chose which to do and in what order: no re-seeding on restart, no built-in JWT
+   secret, one route decorator, then snapshot reads, one error-code list, the CLI move, lock
+   timeouts, `product_id` naming, and a test for a NUL character in a coupon code. I capped the
+   UI tests at five.
+10. **History.** The first commit history followed the layers of the code. I asked for it to be
+    rewritten as 17 GitHub issues with short commits, one set per issue.
+
+### What the AI checked on its own
+
+These were not requests from me; I reviewed the results.
+
+- To check that tests can fail, it broke each guard in a copy of the code and reran them,
   repeating the concurrency ones five times: the cart, product and coupon locks, the lock
   order, the generation lock, the owner filters, the admin hook, the token, signature, expiry
   and algorithm checks, the authentication switch, a leaked database connection, and the order
   list's paging. One break was missed at first (an order list that dropped its last row,
-  because the test paged two at a time), so the test was strengthened and the break rerun.
-  An earlier break made no difference because it used the wrong PyJWT option; it was redone
-  rather than counted as a pass.
-- Error codes are one `ErrorCode` enum. A test fails if `openapi.yaml` or the `API.md` error
-  table lists a different set, or if a module raises a code written as a string. That test also
-  found two codes I had added that nothing can return, and an apostrophe in a fallback code.
-- It had seeded two promotional coupons, which made the report's `generated` figure disagree
-  with the order count. I asked for them to be removed, so every coupon now comes from a
-  milestone. Its tests had relied on them, so the test fixture adds two coupons and a test
-  asserts the shipped seed has none.
-- It computed the next milestone as the highest generated plus *n*, which skips milestones if *n*
-  is lowered later. I asked for the smallest reached milestone without a coupon, and a test
-  lowers *n* from 5 to 3 to check it.
-- Its UI tests passed on the first run, so I had it break the UI nine ways in a copy to prove
-  they can fail; all nine were caught.
-- For the later review fixes it did the same: each guard (the order queries, the 503 handler,
-  the two authentication modes, the reset confirmation, the pool timeout, the index and the
-  locks under separate processes) was broken in a copy and a test failed. One test first passed
-  without the coupon lock because every cart held the same product, whose row lock serialised
-  them; I had the carts use different products so only the coupon lock was being tested.
+  because the test paged two at a time), so it strengthened the test and reran the break. An
+  earlier break made no difference because it used the wrong PyJWT option; it redid it rather
+  than counting it as a pass.
+- The error-code test (one `ErrorCode` enum, compared with `openapi.yaml` and the `API.md`
+  table) found two codes the AI had added that nothing can return, and an apostrophe in a
+  fallback code.
+- Its own review found that the next milestone was computed as the highest generated plus *n*,
+  which skips milestones if *n* is lowered later. It fixed that, with a test that lowers *n*
+  from 5 to 3.
+- Its UI tests passed on the first run, so it broke the UI nine ways in a copy to show the tests
+  can fail; all nine were caught.
+- One test first passed without the coupon lock because every cart held the same product, whose
+  row lock serialised the checkouts. It changed the carts to use different products so only the
+  coupon lock was tested.
 - For the start-up and routing changes it broke the seed-once rule, the secret checks, the
-  snapshot setting and the decorator in a copy and confirmed a test failed each time. One break
-  (making the seed file overwrite roles) changes nothing observable, because the seed now runs
-  only in an empty database, so it was left as an equivalent change.
+  snapshot setting and the decorator in a copy. One break (making the seed file overwrite roles)
+  changes nothing observable, because the seed now runs only in an empty database, so it was
+  left as an equivalent change.
 - It ran 200 concurrent shoppers against two gunicorn workers and checked stock, order and
-  coupon totals. That was done on the first version of checkout.
-- It wrote the OpenAPI document and a contract test that validates the spec, compares it
-  with the Flask routes, checks real responses against the schemas, and fails if a documented
-  status is never returned. It then edited the spec in a copy (an extra field, a rename, a
-  wrong status, an unlisted route, a changed type) and confirmed each edit fails the test.
-- It tested each UI change in a headless browser against a copy of the app on other ports,
-  with authentication both off and on.
-
-**Where review redirected the AI's output**
-
-- The first version had no authentication: callers sent a `user_id` and the admin endpoints
-  were open. I asked for versioned paths and JWTs carrying the user and role, with admin
-  checks in the API and a hardcoded token per user in the UI. That removed `user_id` from
-  every request and made ownership checks necessary on carts and orders (Decisions 10, 11).
-- The first version had administrator-only coupon generation. I asked for the coupon to be
-  generated during the *n*th checkout and shown to the customer, then for earned coupons to be
-  private to their owner. After I checked the result against the brief, which only has an
-  administrator generating coupons, I asked for strictly administrator-generated, public
-  coupons, and for a repeat request to return the existing coupon. All the issuing and
-  ownership code was removed (Decision 8). The AI had implemented each request faithfully but
-  had not weighed it against the brief; the review did.
-- It added authentication that made every call fail without a token. I asked for a setting
-  with the default off, so the API can be exercised freely (Decision 9).
-- It left the report unreconcilable through the API: orders were owner-only and no list
-  existed. I asked for an administrator order list and a test that reconciles it with the
-  report, and for a test of the connection pool's available count.
-- It reviewed its own code and listed fixes by impact. I chose three: restarts must not re-seed
-  and overwrite data, authentication must not run on a guessable secret, and the repeated
-  transaction code in the routes should be one decorator. Making the second one safe also meant
-  removing the built-in secret and supplying the demo value from the Makefile instead.
-- It wrote checkout's order lines and stock updates as one query per cart line. I asked for
-  them to be batched, and each is now a single statement over arrays of values.
-- It built the coupon list so it appeared only when the cart had items, which left no place
-  to see coupons with an empty cart. I pointed this out and it was moved to a box that is
-  always visible.
+  coupon totals, on the first version of checkout.
+- It wrote the OpenAPI document and a contract test that validates the spec, compares it with
+  the Flask routes, checks real responses against the schemas, and fails if a documented status
+  is never returned. It then edited the spec in a copy (an extra field, a rename, a wrong
+  status, an unlisted route, a changed type) and confirmed each edit fails the test.
+- It tested each UI change in a headless browser against a copy of the app on other ports, with
+  authentication both off and on.
 
 ## With another two hours
 
@@ -371,4 +385,6 @@ an agent session, and later changes were made the same way. Checks it ran:
 
 ## Time spent
 
-> **To be completed by the candidate**, including review time.
+About 4 hours, worked in chunks: planning, reviewing and discussing the design with the AI,
+and testing. This includes review time. The AI wrote the code and documents, so these hours are
+my planning, review and testing.
