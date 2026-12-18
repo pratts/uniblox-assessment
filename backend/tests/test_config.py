@@ -55,3 +55,13 @@ def test_the_pool_timeout_is_a_setting(monkeypatch):
     assert Config().db_pool_timeout == 3
     monkeypatch.delenv("DB_POOL_TIMEOUT")
     assert Config().db_pool_timeout == 10
+
+
+def test_the_pool_uses_the_configured_timeout(app):
+    from app.db import create_pool
+
+    pool = create_pool(Config(database_url=app.config["STORE"].database_url, db_pool_timeout=7))
+    try:
+        assert pool.timeout == 7
+    finally:
+        pool.close()
