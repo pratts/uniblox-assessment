@@ -1,0 +1,17 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: store
+      POSTGRES_PASSWORD: store   # local development only
+      POSTGRES_DB: store
+    ports:
+      - "127.0.0.1:5433:5432"    # 5433 avoids a locally installed Postgres
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "store", "-d", "store"]
+      interval: 1s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+volumes:
+  pgdata:
